@@ -1,6 +1,8 @@
 from .config import Config
 from .core.mode_manager import ModeManager
+from .core.ocr_mode_manager import OCRModeManager
 from .hardware.button import ButtonController
+from .hardware.ocr_button import OCRButtonController
 from .hardware.camera import OpenCVCamera, PiCamera2Capture
 from .services.audio import ReadingTTS
 from .services.bookmarks import BookmarkStore
@@ -15,6 +17,27 @@ def make_camera():
         return OpenCVCamera(Config.CAMERA_INDEX,
                             Config.CAMERA_WIDTH,
                             Config.CAMERA_HEIGHT)
+
+
+def init_ocr_subsystem(reader, tts, detector_controller=None, mode_manager=None):
+    """
+    Initializes dedicated 4-click button-driven OCR subsystem.
+    Returns (ocr_manager, ocr_button).
+    """
+    ocr_button = OCRButtonController(
+        pin         = Config.OCR_BUTTON_PIN,
+        bounce_time = Config.OCR_BUTTON_BOUNCE_TIME,
+        cooldown    = Config.OCR_CAPTURE_COOLDOWN,
+    )
+    ocr_manager = OCRModeManager(
+        page_reader         = reader,
+        tts                 = tts,
+        button              = ocr_button,
+        detector_controller = detector_controller,
+        mode_manager        = mode_manager,
+    )
+    ocr_manager.start()
+    return ocr_manager, ocr_button
 
 
 def init_reader_subsystem(detector_controller=None, capture_fn=None):

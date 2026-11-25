@@ -4,6 +4,9 @@ import numpy as np
 class OpenCVCamera:
     def __init__(self, index=0, width=1280, height=720):
         import cv2
+        self.index = index
+        self.width = width
+        self.height = height
         self.cap = cv2.VideoCapture(index)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
@@ -11,13 +14,24 @@ class OpenCVCamera:
             raise RuntimeError(f"Camera {index} not available")
 
     def capture(self) -> np.ndarray:
+        if self.cap is None or not self.cap.isOpened():
+            self.reopen()
         ok, frame = self.cap.read()
         if not ok:
             raise RuntimeError("Camera capture failed")
         return frame
 
     def release(self):
-        self.cap.release()
+        if self.cap is not None:
+            self.cap.release()
+
+    def reopen(self):
+        import cv2
+        self.cap = cv2.VideoCapture(self.index)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"Camera {self.index} not available")
 
 
 class PiCamera2Capture:

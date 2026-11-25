@@ -22,6 +22,12 @@ class Config:
     BUTTON_LONG_PRESS_SEC = 1.5
     BUTTON_DOUBLE_GAP     = 0.4
 
+    # --- Dedicated OCR Button -----------------------------------
+    OCR_BUTTON_PIN         = int(os.getenv("SC_OCR_BUTTON_PIN", "27"))
+    OCR_BUTTON_BOUNCE_TIME = 0.05
+    OCR_CAPTURE_COOLDOWN   = 0.8   # seconds; resets click counter
+    OCR_PREVIEW_FPS        = 5     # optional low-fps preview while armed
+
     # --- Bookmarks ----------------------------------------------
     BOOKMARKS_PATH = os.getenv("SC_BOOKMARKS_PATH",
                                "~/.smart_cane_bookmarks.json")

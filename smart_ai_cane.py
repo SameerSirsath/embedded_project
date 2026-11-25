@@ -29,7 +29,10 @@ import requests
 from ultralytics import YOLO
 
 # Smart Cane Reader Subsystem integration
-from smart_cane.main import init_reader_subsystem
+from smart_cane.config import Config
+from smart_cane.core.ocr_mode_manager import OCRModeManager
+from smart_cane.hardware.ocr_button import OCRButtonController
+from smart_cane.main import init_reader_subsystem, init_ocr_subsystem
 
 
 class DetectorController:
@@ -477,6 +480,23 @@ def main():
         print(f"[!] Reader subsystem init note: {e}")
         manager, tts = None, None
 
+    # Dedicated OCR Button Subsystem (Pin 27, 4-state state machine)
+    ocr_manager, ocr_button = None, None
+    if manager and manager.reader and tts:
+        try:
+            ocr_button = OCRButtonController(pin=Config.OCR_BUTTON_PIN)
+            ocr_manager = OCRModeManager(
+                page_reader=manager.reader,
+                tts=tts,
+                button=ocr_button,
+                detector_controller=detector,
+                mode_manager=manager,
+            )
+            ocr_manager.start()
+            print(f"[+] Dedicated OCR Button Subsystem armed on GPIO {Config.OCR_BUTTON_PIN}")
+        except Exception as e:
+            print(f"[!] OCR subsystem init note: {e}")
+
     # Auxiliary / Fallback Audio Engine
     audio_announcer = AsyncAudioAnnouncer(cooldown=3.0)
     if not (detector and detector.tts):
@@ -668,6 +688,11 @@ def main():
     # =========================================================
 
     print("[+] Cleaning up resources...")
+    if ocr_manager:
+        try:
+            ocr_manager.handle_click(4)
+        except Exception:
+            pass
     audio_announcer.speak("Smart cane system shutting down.", force=True)
     time.sleep(0.8)
     audio_announcer.stop()

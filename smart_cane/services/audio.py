@@ -21,10 +21,17 @@ class ReadingTTS:
         self._worker.start()
 
     # --------- public API ---------------------------------------
+    def _ensure_worker(self):
+        if not hasattr(self, "_worker") or not self._worker.is_alive():
+            self.stopped.clear()
+            self._worker = threading.Thread(target=self._run, daemon=True)
+            self._worker.start()
+
     def speak(self, text, interrupt=False):
         if interrupt:
             self.stop()
-            self.stopped.clear()
+        self.stopped.clear()
+        self._ensure_worker()
         for sent in self.split(text):
             self.q.put(sent)
 
