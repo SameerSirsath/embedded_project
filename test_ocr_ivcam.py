@@ -13,10 +13,12 @@ Features:
   - Burst-Capture Focus Score: Grabs sharpest frame using Laplacian variance
   - Dual Preprocessing Modes: 'book' (printed pages) vs 'screen' (monitors/phones)
   - Natural Reading Order: Multi-column and line sorting
-  - Robust Multi-Tier TTS Voice Engine: Reads recognized text aloud cleanly on Windows (SAPI) & Linux
+  - Automatic Speaker Selection: Defaults to Laptop Speakers (Realtek) over idle Bluetooth headsets
+  - Live Audio Device Switcher: Press [a] to toggle between Speakers and Bluetooth Headphones
   - Interactive Key Controls:
       [SPACE] / [r] : Run OCR on current view (burst grab & read aloud)
-      [t]           : Audio Test (Test speaker reading aloud immediately)
+      [t]           : Test Voice (Plays system chime & speaks test phrase)
+      [a]           : Switch Audio Output (Toggles between Laptop Speakers and Headphones)
       [n]           : Switch Camera (Toggle between iVCam Mobile and Laptop Webcam)
       [m]           : Toggle OCR Mode (Book Mode <-> Screen Mode)
       [p]           : Toggle Preprocessed Binary Image View
@@ -26,10 +28,11 @@ Features:
       [q] / [ESC]   : Exit test script
 
 Usage:
-  python test_ocr_ivcam.py               # Auto-detects & prefers iVCam (Index 1)
-  python test_ocr_ivcam.py --cam 1       # Explicitly use iVCam mobile camera
-  python test_ocr_ivcam.py --cam 0       # Use laptop integrated camera
-  python test_ocr_ivcam.py --mode screen # Use screen preprocessing mode
+  python test_ocr_ivcam.py                # Auto-selects iVCam + Laptop Speakers
+  python test_ocr_ivcam.py --cam 1        # Explicitly use iVCam mobile camera
+  python test_ocr_ivcam.py --cam 0        # Use laptop integrated camera
+  python test_ocr_ivcam.py --audio-device 0 # Force output device 0 (e.g. Headphones)
+  python test_ocr_ivcam.py --mode screen  # Use screen preprocessing mode
 ================================================================================
 """
 
@@ -67,24 +70,36 @@ class AsyncSpeaker:
     """
     Robust non-blocking TTS worker thread.
     Uses native Windows SAPI COM (with STA thread initialization) on Windows
-    for 100% reliable, zero-lag, loud audio. Falls back to pyttsx3 or espeak-ng.
+    for 100% reliable, zero-lag, loud audio. Defaults to built-in laptop speakers
+    so audio is never lost to idle Bluetooth headphones.
     """
 
-    def __init__(self, rate=170, enabled=True):
+    def __init__(self, rate=170, enabled=True, preferred_audio_idx=None):
         self.enabled = enabled
         self.rate = rate
+        self.preferred_audio_idx = preferred_audio_idx
         self.queue = queue.Queue()
         self._stop_event = threading.Event()
         self._speaking_event = threading.Event()
         self._current_sentence = ""
+        self._current_output_name = "Detecting..."
+        self._audio_outputs = []
+        self._current_output_idx = 0
+        self._sapi_voice = None
+        self._ready_event = threading.Event()
+
         self._worker_thread = threading.Thread(target=self._run, daemon=True)
         self._worker_thread.start()
+        self._ready_event.wait(timeout=2.0)
 
     def is_speaking(self) -> bool:
         return self._speaking_event.is_set()
 
     def get_current_sentence(self) -> str:
         return self._current_sentence
+
+    def get_active_output_name(self) -> str:
+        return self._current_output_name
 
     def speak(self, text: str, interrupt: bool = True):
         if not self.enabled or not text.strip():
@@ -93,7 +108,15 @@ class AsyncSpeaker:
             self.stop()
         sentences = self.split(text)
         for s in sentences:
-            self.queue.put(s)
+            self.queue.put(("SPEAK", s))
+
+    def test_audio(self):
+        """Immediately queues an audio test with a system chime."""
+        self.queue.put(("TEST_AUDIO", None))
+
+    def cycle_audio_output(self):
+        """Switches to the next available audio output device."""
+        self.queue.put(("CYCLE_OUTPUT", None))
 
     def stop(self):
         with self.queue.mutex:
@@ -104,11 +127,18 @@ class AsyncSpeaker:
     @staticmethod
     def split(text: str):
         text = re.sub(r"\s+", " ", text).strip()
-        # Split into sentences or clauses for natural rhythm
         parts = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", text) if s.strip()]
         if not parts:
             return [text]
         return parts
+
+    def _play_chime(self):
+        if os.name == "nt":
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
 
     def _run(self):
         sapi_voice = None
@@ -123,7 +153,38 @@ class AsyncSpeaker:
                 sapi_voice = win32com.client.Dispatch("SAPI.SpVoice")
                 sapi_voice.Rate = 1
                 sapi_voice.Volume = 100
-                print("[TTS] Windows SAPI Speech Synthesizer initialized successfully (Volume: 100%).")
+
+                # Detect and list audio outputs
+                outputs = sapi_voice.GetAudioOutputs()
+                self._audio_outputs = [outputs.Item(i).GetDescription() for i in range(outputs.Count)]
+
+                # Default to Laptop Speakers if available (prevents sound routing to idle/case headphones)
+                chosen_idx = None
+                if self.preferred_audio_idx is not None and 0 <= self.preferred_audio_idx < outputs.Count:
+                    chosen_idx = self.preferred_audio_idx
+                else:
+                    for i, name in enumerate(self._audio_outputs):
+                        if "speaker" in name.lower():
+                            chosen_idx = i
+                            break
+                    if chosen_idx is None and outputs.Count > 0:
+                        chosen_idx = 0
+
+                if chosen_idx is not None:
+                    sapi_voice.AudioOutput = outputs.Item(chosen_idx)
+                    self._current_output_idx = chosen_idx
+                    self._current_output_name = self._audio_outputs[chosen_idx]
+                else:
+                    self._current_output_name = "Default Windows Device"
+
+                self._sapi_voice = sapi_voice
+                print("\n[TTS] SAPI Speech Synthesizer Initialized Successfully (Volume: 100%)")
+                print(f"[TTS] Active Audio Device : [{self._current_output_idx}] {self._current_output_name}")
+                print(f"[TTS] Detected Outputs ({outputs.Count}):")
+                for i, name in enumerate(self._audio_outputs):
+                    flag = " <== ACTIVE" if i == self._current_output_idx else ""
+                    print(f"      [{i}] {name}{flag}")
+
             except Exception as e:
                 print(f"[TTS] SAPI initialization failed ({e}), falling back to pyttsx3.")
                 sapi_voice = None
@@ -135,49 +196,86 @@ class AsyncSpeaker:
                 pyttsx_engine = pyttsx3.init()
                 pyttsx_engine.setProperty("rate", self.rate)
                 pyttsx_engine.setProperty("volume", 1.0)
+                self._current_output_name = "pyttsx3 Audio"
                 print("[TTS] pyttsx3 Speech Synthesizer initialized.")
             except Exception as e:
                 print(f"[TTS] pyttsx3 initialization failed ({e}).")
 
+        self._ready_event.set()
+
         while not self._stop_event.is_set():
             try:
-                sent = self.queue.get(timeout=0.15)
+                item = self.queue.get(timeout=0.15)
             except queue.Empty:
                 self._current_sentence = ""
                 self._speaking_event.clear()
                 continue
 
-            if not self.enabled:
+            action, payload = item
+
+            # Handle Audio Output Device Switching
+            if action == "CYCLE_OUTPUT":
+                if sapi_voice and self._audio_outputs:
+                    outputs = sapi_voice.GetAudioOutputs()
+                    next_idx = (self._current_output_idx + 1) % len(self._audio_outputs)
+                    sapi_voice.AudioOutput = outputs.Item(next_idx)
+                    self._current_output_idx = next_idx
+                    self._current_output_name = self._audio_outputs[next_idx]
+                    print(f"\n[AUDIO] Switched output device to: [{next_idx}] {self._current_output_name}")
+                    self._play_chime()
+                    sapi_voice.Speak(f"Audio output switched to {self._current_output_name}")
                 self.queue.task_done()
                 continue
 
-            self._current_sentence = sent
-            self._speaking_event.set()
-            print(f"[AUDIO] Reading aloud: \"{sent}\"")
-
-            try:
+            # Handle Audio Test
+            elif action == "TEST_AUDIO":
+                self._speaking_event.set()
+                self._current_sentence = f"Audio Test on {self._current_output_name}"
+                print(f"\n[AUDIO] Testing sound on: {self._current_output_name}")
+                self._play_chime()
+                time.sleep(0.2)
+                test_phrase = f"Audio test. Voice synthesizer is working loud and clear on {self._current_output_name}."
                 if sapi_voice is not None:
-                    # SVSFDefault = 0 (Synchronous in this worker thread)
-                    sapi_voice.Speak(sent)
+                    sapi_voice.Speak(test_phrase)
                 elif pyttsx_engine is not None:
-                    pyttsx_engine.say(sent)
+                    pyttsx_engine.say(test_phrase)
                     pyttsx_engine.runAndWait()
-                elif os.name == "nt":
-                    # Fallback via PowerShell
-                    import subprocess
-                    clean_msg = sent.replace("'", "").replace('"', "")
-                    cmd = f"Add-Type -AssemblyName System.speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{clean_msg}');"
-                    subprocess.run(["powershell", "-NoProfile", "-Command", cmd], creationflags=subprocess.CREATE_NO_WINDOW, timeout=5.0)
-                else:
-                    # Linux / Raspberry Pi fallback
-                    import subprocess
-                    subprocess.run(["espeak-ng", sent], stderr=subprocess.DEVNULL, timeout=5.0)
-            except Exception as e:
-                print(f"[TTS] Error during speech synthesis: {e}")
-            finally:
                 self._current_sentence = ""
                 self._speaking_event.clear()
                 self.queue.task_done()
+                continue
+
+            # Handle Normal Speech Reading
+            elif action == "SPEAK":
+                sent = payload
+                if not self.enabled or not sent:
+                    self.queue.task_done()
+                    continue
+
+                self._current_sentence = sent
+                self._speaking_event.set()
+                print(f"[AUDIO] Reading aloud: \"{sent}\"")
+
+                try:
+                    if sapi_voice is not None:
+                        sapi_voice.Speak(sent)
+                    elif pyttsx_engine is not None:
+                        pyttsx_engine.say(sent)
+                        pyttsx_engine.runAndWait()
+                    elif os.name == "nt":
+                        import subprocess
+                        clean_msg = sent.replace("'", "").replace('"', "")
+                        cmd = f"Add-Type -AssemblyName System.speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{clean_msg}');"
+                        subprocess.run(["powershell", "-NoProfile", "-Command", cmd], creationflags=subprocess.CREATE_NO_WINDOW, timeout=5.0)
+                    else:
+                        import subprocess
+                        subprocess.run(["espeak-ng", sent], stderr=subprocess.DEVNULL, timeout=5.0)
+                except Exception as e:
+                    print(f"[TTS] Error during speech synthesis: {e}")
+                finally:
+                    self._current_sentence = ""
+                    self._speaking_event.clear()
+                    self.queue.task_done()
 
 
 # ==============================================================================
@@ -320,6 +418,7 @@ def draw_ocr_hud(
     voice_enabled: bool,
     is_speaking: bool,
     current_spoken_sentence: str,
+    audio_output_name: str,
     show_preproc: bool,
     last_text: str,
     boxes: list,
@@ -327,7 +426,7 @@ def draw_ocr_hud(
     status_msg: str,
     focus_score: float = -1.0
 ) -> np.ndarray:
-    """Draws rich interactive HUD with text boxes, status banner, and transcript panel."""
+    """Draws rich interactive HUD with text boxes, status banner, audio device, and transcript panel."""
     h, w = frame.shape[:2]
     canvas = frame.copy()
 
@@ -369,27 +468,28 @@ def draw_ocr_hud(
     # Camera & Source Indicator
     cam_color = (0, 255, 180) if "iVCam" in cam_label else (255, 200, 50)
     cv2.circle(canvas, (18, 21), 6, (0, 255, 0), -1)
-    cv2.putText(canvas, f"CAM: {cam_label}", (32, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, cam_color, 2, cv2.LINE_AA)
+    cv2.putText(canvas, f"CAM: {cam_label}", (32, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, cam_color, 2, cv2.LINE_AA)
 
-    # Mode indicator
-    mode_str = f"MODE: {mode.upper()}"
-    cv2.putText(canvas, mode_str, (w // 2 - 130, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 220, 220), 1, cv2.LINE_AA)
+    # Shorten Audio Output Name for HUD
+    short_audio = audio_output_name.split("(")[0].strip() if "(" in audio_output_name else audio_output_name[:18]
+    audio_tag = f"AUDIO: {short_audio} [Press 'a']"
+    cv2.putText(canvas, audio_tag, (w // 2 - 130, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 220, 255), 1, cv2.LINE_AA)
 
-    # Voice & Speaking indicator
+    # Voice / Speaking Indicator
     if is_speaking:
-        voice_str = "VOICE: SPEAKING ALOUD"
+        voice_str = "VOICE: SPEAKING"
         v_col = (0, 255, 255)
     elif voice_enabled:
-        voice_str = "VOICE: READY"
+        voice_str = "VOICE: ON"
         v_col = (0, 255, 120)
     else:
-        voice_str = "VOICE: MUTED"
+        voice_str = "VOICE: OFF"
         v_col = (120, 120, 120)
 
-    cv2.putText(canvas, voice_str, (w // 2 + 30, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, v_col, 2, cv2.LINE_AA)
+    cv2.putText(canvas, voice_str, (w - 230, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.46, v_col, 2, cv2.LINE_AA)
 
     fps_str = f"FPS: {fps:.1f}"
-    cv2.putText(canvas, fps_str, (w - 110, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(canvas, fps_str, (w - 95, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1, cv2.LINE_AA)
 
     # 3. Bottom Card: Extracted Text Transcript
     card_h = 145
@@ -408,16 +508,15 @@ def draw_ocr_hud(
         header_text += f" | OCR Latency: {ocr_time_ms:.0f} ms"
     if focus_score > 0:
         header_text += f" | Sharpness: {focus_score:.1f}"
-    header_text += ")"
+    header_text += f" | Out: {short_audio})"
 
-    cv2.putText(canvas, header_text, (16, card_y + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.5, border_color, 1, cv2.LINE_AA)
+    cv2.putText(canvas, header_text, (16, card_y + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, border_color, 1, cv2.LINE_AA)
 
     # Render Active Spoken Sentence or Extracted Text
     if is_speaking and current_spoken_sentence:
         spk_label = f"Speaking Now: \"{current_spoken_sentence}\""
         cv2.putText(canvas, spk_label[:100], (18, card_y + 52), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2, cv2.LINE_AA)
     elif last_text.strip():
-        # Wrap text nicely across card width
         words = last_text.split()
         lines = []
         curr_line = ""
@@ -453,10 +552,10 @@ def draw_ocr_hud(
     # 4. Status Prompt / Key Shortcuts Bar
     cv2.putText(
         canvas,
-        "[SPACE]: Read OCR  |  [t]: Test Voice  |  [n]: Switch Cam  |  [m]: Mode  |  [v]: Voice  |  [s]: Save  |  [q]: Quit",
+        "[SPACE]: Read OCR  |  [t]: Test Audio  |  [a]: Switch Audio (Speakers/Headset)  |  [n]: Cam  |  [q]: Quit",
         (16, card_y + card_h - 12),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
+        0.40,
         (130, 200, 255),
         1,
         cv2.LINE_AA,
@@ -496,6 +595,7 @@ def run_ocr_testing(
     ocr_mode: str = "book",
     voice: bool = True,
     burst_count: int = 3,
+    audio_device_idx: int = None,
 ):
     print("\n" + "=" * 75)
     print(" [OCR] LIVE OCR TESTING WITH iVCam MOBILE CAMERA")
@@ -512,13 +612,13 @@ def run_ocr_testing(
         active_cam_idx = cam_index
     elif any(c[0] == 1 for c in cams):
         active_cam_idx = 1
-        print("[[OK]] Automatically selected [1] e2eSoft iVCam (Mobile Camera)")
+        print("[OK] Automatically selected [1] e2eSoft iVCam (Mobile Camera)")
     else:
         active_cam_idx = cams[0][0]
-        print(f"[[OK]] Defaulting to camera [{active_cam_idx}] ({cams[0][1]})")
+        print(f"[OK] Defaulting to camera [{active_cam_idx}] ({cams[0][1]})")
 
-    # 2. Initialize Audio TTS Speaker
-    speaker = AsyncSpeaker(rate=170, enabled=voice)
+    # 2. Initialize Audio TTS Speaker (Defaults to Laptop Speakers!)
+    speaker = AsyncSpeaker(rate=170, enabled=voice, preferred_audio_idx=audio_device_idx)
     time.sleep(0.3)
     speaker.speak("OCR mobile camera testing ready. Press space to read.")
 
@@ -552,7 +652,8 @@ def run_ocr_testing(
     print("\n" + "-" * 75)
     print("  KEYBOARD CONTROLS:")
     print("    [SPACE] / [r] : Run OCR & read text aloud via TTS")
-    print("    [t]           : Test Voice (Immediately speaks a test sentence)")
+    print("    [t]           : Test Voice (Plays chime & speaks test phrase on active speaker)")
+    print("    [a]           : Switch Audio Output (Toggles between Laptop Speakers & Headphones)")
     print("    [n]           : Switch Camera (Toggle between iVCam Mobile & Laptop)")
     print("    [m]           : Toggle Mode (Book Mode <-> Screen Mode)")
     print("    [p]           : Toggle Preprocessing Binary View")
@@ -612,6 +713,7 @@ def run_ocr_testing(
                     voice_enabled=voice_active,
                     is_speaking=speaker.is_speaking(),
                     current_spoken_sentence=speaker.get_current_sentence(),
+                    audio_output_name=speaker.get_active_output_name(),
                     show_preproc=show_preproc_view,
                     last_text=last_extracted_text,
                     boxes=detected_boxes,
@@ -675,10 +777,16 @@ def run_ocr_testing(
                     status_time = time.time()
 
             elif key == ord("t"):  # Audio test key
-                print("\n[[AUDIO]] Audio test triggered by user (Pressing [t])...")
-                status_message = "Audio Test: Speaking aloud..."
+                print("\n[AUDIO] Audio test triggered by user (Pressing [t])...")
+                status_message = "Testing audio output..."
                 status_time = time.time()
-                speaker.speak("Audio test. Voice synthesizer is working loud and clear.", interrupt=True)
+                speaker.test_audio()
+
+            elif key == ord("a"):  # Switch Audio Output Device (Speakers <-> Headphones)
+                print("\n[AUDIO] Switching audio output device (Pressing [a])...")
+                status_message = "Switching audio output device..."
+                status_time = time.time()
+                speaker.cycle_audio_output()
 
             elif key == ord("n"):  # Switch Camera
                 available_indices = [c[0] for c in cams]
@@ -730,14 +838,15 @@ def run_ocr_testing(
                     tf.write(f"Timestamp: {ts}\n")
                     tf.write(f"Camera: {cam_label}\n")
                     tf.write(f"Mode: {current_mode}\n")
+                    tf.write(f"Audio Output: {speaker.get_active_output_name()}\n")
                     tf.write(f"Latency: {last_ocr_time_ms:.1f} ms\n")
                     tf.write("=" * 60 + "\n")
                     tf.write(last_extracted_text + "\n")
 
                 status_message = f"Saved snapshot to {img_path.name}"
                 status_time = time.time()
-                print(f"[[OK]] Saved snapshot: {img_path}")
-                print(f"[[OK]] Saved transcript: {txt_path}")
+                print(f"[OK] Saved snapshot: {img_path}")
+                print(f"[OK] Saved transcript: {txt_path}")
 
             elif key == ord("c"):  # Clear
                 last_extracted_text = ""
@@ -755,7 +864,7 @@ def run_ocr_testing(
         speaker.stop()
         stream.stop()
         cv2.destroyAllWindows()
-        print("[[OK]] Clean exit completed.")
+        print("[OK] Clean exit completed.")
 
 
 # ==============================================================================
@@ -777,6 +886,12 @@ def main():
     parser.add_argument("--mode", default="book", choices=["book", "screen"], help="OCR preprocessing mode")
     parser.add_argument("--no-voice", action="store_true", help="Disable TTS reading aloud")
     parser.add_argument("--burst", type=int, default=3, help="Burst capture frames count for sharpness selection")
+    parser.add_argument(
+        "--audio-device",
+        type=int,
+        default=None,
+        help="Index of audio output device (defaults to Laptop Speakers)",
+    )
 
     args = parser.parse_args()
 
@@ -787,6 +902,7 @@ def main():
         ocr_mode=args.mode,
         voice=not args.no_voice,
         burst_count=args.burst,
+        audio_device_idx=args.audio_device,
     )
 
 

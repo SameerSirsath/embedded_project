@@ -7,7 +7,7 @@ import threading
 class ReadingTTS:
     """
     Threaded TTS with pause / resume / stop + alert ducking.
-    Supports Windows SAPI (via COM with CoInitialize) and Linux (espeak-ng / pyttsx3).
+    Supports Windows SAPI (with automatic speaker selection & STA COM init) and Linux (espeak-ng / pyttsx3).
     """
 
     def __init__(self, rate=170, voice=None):
@@ -54,6 +54,12 @@ class ReadingTTS:
                     sapi = win32com.client.Dispatch("SAPI.SpVoice")
                     sapi.Rate = 1
                     sapi.Volume = 100
+                    # Prefer laptop speakers
+                    outputs = sapi.GetAudioOutputs()
+                    for i in range(outputs.Count):
+                        if "speaker" in outputs.Item(i).GetDescription().lower():
+                            sapi.AudioOutput = outputs.Item(i)
+                            break
                     sapi.Speak(message)
                     return
                 except Exception:
@@ -87,6 +93,12 @@ class ReadingTTS:
                 sapi_voice = win32com.client.Dispatch("SAPI.SpVoice")
                 sapi_voice.Rate = 1
                 sapi_voice.Volume = 100
+                # Auto-select laptop speakers if available over idle Bluetooth headphones
+                outputs = sapi_voice.GetAudioOutputs()
+                for i in range(outputs.Count):
+                    if "speaker" in outputs.Item(i).GetDescription().lower():
+                        sapi_voice.AudioOutput = outputs.Item(i)
+                        break
             except Exception:
                 sapi_voice = None
 
