@@ -1,21 +1,27 @@
 """
 ================================================================================
-SMART AI NAVIGATION CANE WITH YOLO OBSTACLE DETECTION & HARDWARE INTEGRATION
+SMART AI NAVIGATION CANE - COMPLETE UNIFIED MASTER SYSTEM
 ================================================================================
-Integrated Features:
-  - Computer Vision: YOLOv8 / ONNX real-time obstacle detection
-  - 3-Zone Spatial Corridors: Left | Center Path (Direct Hazard) | Right
-  - Non-blocking Bluetooth Audio alerts (espeak-ng / espeak background queue)
-  - Ultrasonic sensor distance measurement (HC-SR04) + Active Buzzer
-  - Emergency SOS Button with GPS live location coordinates (NEO-6M / Serial)
-  - Instant Telegram emergency messaging with Google Maps link
-  - Multi-threaded VideoStream for smooth real-time performance
+Integrated Capabilities:
+  1. Real-Time Obstacle Detection:
+     - YOLOv8 (ONNX / PyTorch) real-time inference with spatial corridor analysis
+     - Left | Center Path (Direct Hazard) | Right 3-zone collision prediction
+     - Directional spoken hazard announcements via non-blocking TTS
+     - Ultrasonic HC-SR04 close-hazard detection (<30 cm) + Active Buzzer
+  2. Single-Button Multiplexing (GPIO 17):
+     - Single Click  : Triggers OCR reading from live camera stream (or stops speech)
+     - Double Click  : Re-captures and re-reads page
+     - Hold 2.0s     : EMERGENCY SOS (Telegram alert + GPS Google Maps link)
+  3. Visual & Terminal Display:
+     - Live GUI window with corridor lines, bounding boxes, distance, and FPS
+     - Live Terminal HUD displaying detection status, hazards, distance, and OCR transcripts
 ================================================================================
 """
 
 import argparse
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -28,33 +34,6 @@ import numpy as np
 import requests
 from ultralytics import YOLO
 
-# Smart Cane Reader Subsystem integration
-from smart_cane.config import Config
-from smart_cane.core.ocr_mode_manager import OCRModeManager
-from smart_cane.hardware.ocr_button import OCRButtonController
-from smart_cane.main import init_reader_subsystem, init_ocr_subsystem
-
-
-class DetectorController:
-    """Lets reader slow YOLO to 2 FPS + routes alerts through TTS."""
-    def __init__(self, tts=None):
-        self.tts = tts
-        self.target_fps = 15
-        self._lock = threading.Lock()
-
-    def set_fps(self, n):
-        with self._lock:
-            self.target_fps = n
-
-    def frame_delay(self):
-        with self._lock:
-            return 1.0 / max(self.target_fps, 1)
-
-    def send_alert(self, message):
-        """Call this INSTEAD of direct beep/TTS for obstacle alerts."""
-        if self.tts:
-            self.tts.alert(message)
-
 # Safe GPS library import
 try:
     import serial
@@ -62,7 +41,6 @@ try:
     HAS_GPS_LIBS = True
 except ImportError:
     HAS_GPS_LIBS = False
-    print("[!] 'pyserial' or 'pynmea2' not installed. GPS will run in simulated mode.")
 
 # Safe GPIO library import
 try:
@@ -70,89 +48,74 @@ try:
     HAS_RPI_GPIO = True
 except Exception:
     HAS_RPI_GPIO = False
-    print("[!] RPi.GPIO not available. Running in simulation mode for GPIO pins.")
 
 
-# =========================================================
-# ---------------- TELEGRAM SETTINGS ----------------------
-# =========================================================
+# ==============================================================================
+# ---------------- CONFIGURATION & PINS ----------------------------------------
+# ==============================================================================
 
+# Hardware GPIO Pins
+BUTTON_PIN = int(os.getenv("SC_BUTTON_PIN", "17"))   # Multifunction Button
+TRIG_PIN   = int(os.getenv("SC_TRIG_PIN", "23"))     # Ultrasonic TRIG
+ECHO_PIN   = int(os.getenv("SC_ECHO_PIN", "24"))     # Ultrasonic ECHO
+BUZZER_PIN = int(os.getenv("SC_BUZZER_PIN", "18"))   # Active Buzzer
+
+# Telegram Credentials
 BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "8781158016:AAEw_jaSW7kqGpDOIJPd9A9d98CcEzT254I")
-CHAT_ID = os.getenv("SC_CHAT_ID", "6019364300")
+CHAT_ID   = os.getenv("SC_CHAT_ID", "6019364300")
 
-
-# =========================================================
-# ---------------- GPIO SETTINGS --------------------------
-# =========================================================
-
-# Ultrasonic Pins (HC-SR04)
-TRIG = 23
-ECHO = 24
-
-# SOS Emergency Button
-BUTTON = 17
-
-# Buzzer Alert
-BUZZER = 18
-
+# Setup Raspberry Pi GPIO
 if HAS_RPI_GPIO:
     try:
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
-
-        GPIO.setup(TRIG, GPIO.OUT)
-        GPIO.setup(ECHO, GPIO.IN)
-
-        GPIO.setup(BUTTON, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-
-        GPIO.setup(BUZZER, GPIO.OUT)
-        GPIO.output(BUZZER, GPIO.LOW)
+        GPIO.setup(TRIG_PIN, GPIO.OUT)
+        GPIO.setup(ECHO_PIN, GPIO.IN)
+        GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+        GPIO.setup(BUZZER_PIN, GPIO.OUT)
+        GPIO.output(BUZZER_PIN, GPIO.LOW)
     except Exception as e:
         print(f"[!] GPIO initialization warning: {e}")
         HAS_RPI_GPIO = False
 
-
-# =========================================================
-# ---------------- GPS SETTINGS ---------------------------
-# =========================================================
-
+# Setup GPS Serial
 gps_serial = None
 if HAS_GPS_LIBS:
-    try:
-        gps_serial = serial.Serial("/dev/ttyS0", 9600, timeout=1)
-    except Exception:
-        gps_serial = None
-        print("[!] GPS serial port /dev/ttyS0 not available. Location will be simulated if button is pressed.")
+    for port in ["/dev/ttyAMA0", "/dev/ttyS0", "/dev/ttyUSB0"]:
+        try:
+            gps_serial = serial.Serial(port, 9600, timeout=1.0)
+            print(f"[+] GPS connected on {port}")
+            break
+        except Exception:
+            pass
 
 
-# =========================================================
-# ---------------- ULTRASONIC FUNCTION --------------------
-# =========================================================
+# ==============================================================================
+# ---------------- ULTRASONIC & GPS SENSORS ------------------------------------
+# ==============================================================================
 
 def get_distance():
-    """Measures distance in cm using the HC-SR04 ultrasonic sensor with timeout safety."""
+    """Measures distance in cm using HC-SR04 with timeout protection."""
     if not HAS_RPI_GPIO:
         return -1
 
     try:
-        GPIO.output(TRIG, False)
+        GPIO.output(TRIG_PIN, False)
         time.sleep(0.005)
-
-        GPIO.output(TRIG, True)
+        GPIO.output(TRIG_PIN, True)
         time.sleep(0.00001)
-        GPIO.output(TRIG, False)
+        GPIO.output(TRIG_PIN, False)
 
         pulse_start = time.time()
         timeout = pulse_start + 0.04
-
-        while GPIO.input(ECHO) == 0:
+        while GPIO.input(ECHO_PIN) == 0:
             pulse_start = time.time()
             if pulse_start > timeout:
                 return -1
 
         pulse_end = time.time()
         timeout = pulse_end + 0.04
-        while GPIO.input(ECHO) == 1:
+        while GPIO.input(ECHO_PIN) == 1:
             pulse_end = time.time()
             if pulse_end > timeout:
                 return -1
@@ -164,144 +127,253 @@ def get_distance():
         return -1
 
 
-# =========================================================
-# ---------------- GPS FUNCTION ---------------------------
-# =========================================================
-
 def get_gps_location():
-    """Reads NMEA sentences from GPS module to extract latitude & longitude."""
-    if gps_serial is None or not HAS_GPS_LIBS:
+    """Extracts latitude & longitude from GPS receiver NMEA sentences."""
+    if gps_serial is None:
         return None, None
 
     start_time = time.time()
-    while time.time() - start_time < 5.0:
+    while time.time() - start_time < 3.0:
         try:
             if hasattr(gps_serial, 'in_waiting') and gps_serial.in_waiting:
                 data = gps_serial.readline().decode('ascii', errors='replace')
                 if data.startswith('$GPGGA') or data.startswith('$GNGGA'):
                     msg = pynmea2.parse(data)
-                    latitude = msg.latitude
-                    longitude = msg.longitude
-                    if latitude != 0 and longitude != 0:
-                        return latitude, longitude
+                    if msg.latitude != 0 and msg.longitude != 0:
+                        return msg.latitude, msg.longitude
         except Exception:
             pass
         time.sleep(0.05)
-
     return None, None
 
 
-# =========================================================
-# ---------------- TELEGRAM FUNCTION ----------------------
-# =========================================================
-
-def send_telegram_message(message):
-    """Sends emergency alert message to Telegram bot in a background thread."""
+def send_telegram_sos(message):
+    """Sends background emergency alert to Telegram bot."""
     def _send():
         try:
             url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-            data = {
-                "chat_id": CHAT_ID,
-                "text": message
-            }
-            requests.post(url, data=data, timeout=5)
-            print("[✓] Telegram SOS message sent successfully!")
+            requests.post(url, data={"chat_id": CHAT_ID, "text": message}, timeout=5)
+            print("\n[✓] Telegram SOS message delivered successfully!")
         except Exception as e:
-            print(f"[!] Failed to send Telegram message: {e}")
+            print(f"\n[!] Failed to send Telegram SOS: {e}")
 
     threading.Thread(target=_send, daemon=True).start()
 
 
-# =========================================================
-# ---------------- NON-BLOCKING AUDIO ENGINE --------------
-# =========================================================
+# ==============================================================================
+# ---------------- NON-BLOCKING AUDIO ENGINE -----------------------------------
+# ==============================================================================
 
-class AsyncAudioAnnouncer:
-    """
-    Dedicated non-blocking audio worker thread.
-    Speaks alerts through the Bluetooth speaker / 3.5mm jack
-    without freezing the camera video stream or sensor loops!
-    """
-    def __init__(self, cooldown=3.0):
-        self.cooldown = cooldown
-        self.speech_queue = queue.Queue(maxsize=3)
-        self.last_spoken_time = 0.0
+class UnifiedAudioEngine:
+    """Non-blocking, interruptible speech synthesizer for Raspberry Pi."""
+    def __init__(self, rate=165):
+        self.rate = rate
+        self.queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self.current_process = None
+        self._is_speaking = False
         self.last_spoken_text = ""
-        self.lock = threading.Lock()
-        self.running = True
+        self.last_spoken_time = 0.0
 
-        self.has_espeak_ng = shutil.which("espeak-ng") is not None
-        self.has_espeak = shutil.which("espeak") is not None
-        self.has_spd_say = shutil.which("spd-say") is not None
+        self._worker_thread = threading.Thread(target=self._run, daemon=True)
+        self._worker_thread.start()
 
-        # Start background worker
-        self.thread = threading.Thread(target=self._worker_loop, daemon=True)
-        self.thread.start()
+    def is_speaking(self):
+        return self._is_speaking or not self.queue.empty()
 
-    def speak(self, text: str, force: bool = False):
-        if not text:
+    def speak(self, text: str, interrupt: bool = False, force: bool = False, cooldown: float = 2.5):
+        if not text or not text.strip():
             return
 
         now = time.time()
-        if not force:
-            if text == self.last_spoken_text and (now - self.last_spoken_time) < self.cooldown:
+        if not force and not interrupt:
+            if text == self.last_spoken_text and (now - self.last_spoken_time) < cooldown:
                 return
-            if (now - self.last_spoken_time) < 1.8:
+            if (now - self.last_spoken_time) < 1.5:
                 return
 
-        with self.lock:
-            self.last_spoken_time = now
-            self.last_spoken_text = text
+        if interrupt:
+            self.stop()
 
-        try:
-            while not self.speech_queue.empty():
-                self.speech_queue.get_nowait()
-            self.speech_queue.put_nowait(text)
-        except queue.Full:
-            pass
+        self.last_spoken_text = text
+        self.last_spoken_time = now
 
-    def _worker_loop(self):
-        while self.running:
-            try:
-                text = self.speech_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
-
-            self._play(text)
-            self.speech_queue.task_done()
-
-    def _play(self, text: str):
-        try:
-            if sys.platform.startswith("linux"):
-                if self.has_espeak_ng:
-                    subprocess.run(["espeak-ng", "-s", "155", "-a", "100", text],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0)
-                elif self.has_spd_say:
-                    subprocess.run(["spd-say", "-r", "-10", text],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0)
-                elif self.has_espeak:
-                    subprocess.run(["espeak", "-s", "155", "-a", "100", text],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0)
-            elif os.name == "nt":
-                clean = text.replace("'", "").replace('"', '')
-                cmd = f"Add-Type -AssemblyName System.speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{clean}');"
-                subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
-                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=4.0)
-        except Exception:
-            pass
+        for sent in self._split(text):
+            self.queue.put(sent)
 
     def stop(self):
-        self.running = False
+        self.stop_event.set()
+        with self.queue.mutex:
+            self.queue.queue.clear()
+        if self.current_process and self.current_process.poll() is None:
+            try:
+                self.current_process.terminate()
+            except Exception:
+                pass
+        self.stop_event.clear()
+        self._is_speaking = False
+
+    @staticmethod
+    def _split(text):
+        clean = re.sub(r"\s+", " ", text).strip()
+        parts = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", clean) if s.strip()]
+        return parts if parts else [clean]
+
+    def _run(self):
+        while True:
+            try:
+                sent = self.queue.get(timeout=0.1)
+            except queue.Empty:
+                self._is_speaking = False
+                continue
+
+            if self.stop_event.is_set():
+                self.queue.task_done()
+                continue
+
+            self._is_speaking = True
+            try:
+                # 1. Native espeak-ng on Raspberry Pi
+                self.current_process = subprocess.Popen(
+                    ["espeak-ng", "-s", str(self.rate), sent],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                self.current_process.wait()
+            except FileNotFoundError:
+                try:
+                    # 2. espeak fallback
+                    self.current_process = subprocess.Popen(
+                        ["espeak", "-s", str(self.rate), sent],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL
+                    )
+                    self.current_process.wait()
+                except Exception:
+                    # 3. Windows PowerShell fallback if testing on Windows
+                    if os.name == 'nt':
+                        clean_sent = sent.replace("'", "").replace('"', '')
+                        cmd = f"Add-Type -AssemblyName System.speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{clean_sent}');"
+                        subprocess.run(["powershell", "-NoProfile", "-Command", cmd], creationflags=subprocess.CREATE_NO_WINDOW, timeout=4.0)
+            finally:
+                self.current_process = None
+                self.queue.task_done()
 
 
-# =========================================================
-# ---------------- SPATIAL CORRIDOR ANALYSIS --------------
-# =========================================================
+# ==============================================================================
+# ---------------- OCR ENGINE (RapidOCR ONNX) ----------------------------------
+# ==============================================================================
+
+class RapidOCRExtractor:
+    def __init__(self):
+        self.engine = None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            self.engine = RapidOCR()
+            print("[+] RapidOCR engine initialized.")
+        except ImportError:
+            try:
+                import pytesseract
+                self.engine = pytesseract
+                print("[+] Tesseract OCR fallback initialized.")
+            except ImportError:
+                print("[!] No OCR library found.")
+
+    @staticmethod
+    def preprocess(image):
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray)
+        blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
+        return cv2.adaptiveThreshold(
+            blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 25, 15
+        )
+
+    def extract_text(self, image):
+        if self.engine is None:
+            return ""
+
+        proc = self.preprocess(image)
+
+        # RapidOCR
+        if hasattr(self.engine, "__call__"):
+            results, _ = self.engine(proc)
+            if not results:
+                results, _ = self.engine(image)
+            if not results:
+                return ""
+            results.sort(key=lambda b: b[0][0][1])  # Top-to-bottom
+            lines = [b[1].strip() for b in results if float(b[2]) > 0.40 and len(b[1].strip()) > 0]
+            return " ".join(lines)
+
+        # PyTesseract fallback
+        import pytesseract
+        return pytesseract.image_to_string(proc).strip()
+
+
+# ==============================================================================
+# ---------------- VIDEO STREAM ------------------------------------------------
+# ==============================================================================
+
+class CameraVideoStream:
+    """Threaded VideoStream for smooth, low-latency webcam or PiCamera capture."""
+    def __init__(self, src=0, resolution=(640, 480)):
+        self.src = int(src) if str(src).isdigit() else str(src)
+        self.resolution = resolution
+        self.stream = None
+        self.grabbed = False
+        self.frame = None
+        self.stopped = False
+        self.lock = threading.Lock()
+
+        # Connect
+        self.stream = cv2.VideoCapture(self.src)
+        if not self.stream.isOpened() and isinstance(self.src, int) and os.name == 'nt':
+            self.stream = cv2.VideoCapture(self.src, cv2.CAP_DSHOW)
+
+        self.stream.set(cv2.CAP_PROP_FRAME_WIDTH, resolution[0])
+        self.stream.set(cv2.CAP_PROP_FRAME_HEIGHT, resolution[1])
+        self.stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        self.grabbed, self.frame = self.stream.read()
+
+    def start(self):
+        threading.Thread(target=self._update, daemon=True).start()
+        return self
+
+    def _update(self):
+        while not self.stopped:
+            if not self.stream.isOpened():
+                time.sleep(0.02)
+                continue
+            grabbed, frame = self.stream.read()
+            if grabbed and frame is not None:
+                with self.lock:
+                    self.grabbed = grabbed
+                    self.frame = frame
+            else:
+                time.sleep(0.01)
+
+    def read(self):
+        with self.lock:
+            if not self.grabbed or self.frame is None:
+                return None
+            return self.frame.copy()
+
+    def stop(self):
+        self.stopped = True
+        if self.stream.isOpened():
+            self.stream.release()
+
+
+# ==============================================================================
+# ---------------- SPATIAL CORRIDOR ANALYSIS -----------------------------------
+# ==============================================================================
 
 def analyze_navigation_corridors(w: int, h: int, boxes, names_map):
     """
-    Partitions camera view into Left, Center Path, and Right corridors.
-    Computes spatial urgency: Center Path hazards have highest priority.
+    Partitions view into Left, Center Path, and Right corridors.
+    Assigns urgency based on distance and corridor position.
     """
     left_boundary = w * 0.33
     right_boundary = w * 0.66
@@ -317,7 +389,6 @@ def analyze_navigation_corridors(w: int, h: int, boxes, names_map):
         box_h = y2 - y1
         height_ratio = box_h / max(h, 1)
 
-        # 3-Zone Corridor
         if cx < left_boundary:
             zone = "Left"
             zone_code = 1
@@ -326,9 +397,8 @@ def analyze_navigation_corridors(w: int, h: int, boxes, names_map):
             zone_code = 2
         else:
             zone = "Center Path"
-            zone_code = 0  # Highest hazard priority
+            zone_code = 0  # Highest priority
 
-        # Proximity Risk Estimation
         if height_ratio > 0.40:
             proximity = "Critical (< 1.5m)"
             urgency = 3
@@ -349,13 +419,12 @@ def analyze_navigation_corridors(w: int, h: int, boxes, names_map):
             "bbox": (int(x1), int(y1), int(x2), int(y2))
         })
 
-    # Sort so closest Center Path hazards come first
     alerts.sort(key=lambda a: (-a["urgency"], a["zone_code"]))
     return alerts
 
 
 def generate_voice_alert(alert):
-    """Formats natural directional speech prompt for visually impaired navigation."""
+    """Formats clear spoken direction for navigation."""
     label = alert["label"]
     zone = alert["zone"]
     urgency = alert["urgency"]
@@ -378,71 +447,197 @@ def generate_voice_alert(alert):
         return f"{label} detected in distance."
 
 
-# =========================================================
-# ---------------- VIDEO STREAM ---------------------------
-# =========================================================
+# ==============================================================================
+# ---------------- MASTER CANE CONTROLLER --------------------------------------
+# ==============================================================================
 
-class VideoStream:
-    """Threaded VideoStream for smooth, low-latency webcam capture."""
-    def __init__(self, src=0, resolution=(640, 480)):
-        cam_src = int(src) if str(src).isdigit() else str(src)
-        self.stream = cv2.VideoCapture(cam_src)
-        if not self.stream.isOpened() and isinstance(cam_src, int) and os.name == 'nt':
-            self.stream = cv2.VideoCapture(cam_src, cv2.CAP_DSHOW)
+class MasterCaneController:
+    """
+    Coordinates:
+      - YOLO Obstacle Detection
+      - OCR Reading Mode
+      - Emergency SOS
+    """
+    def __init__(self, tts, ocr):
+        self.tts = tts
+        self.ocr = ocr
+        self.mode = "NAVIGATION"  # NAVIGATION | OCR_READING | EMERGENCY_SOS
+        self.lock = threading.Lock()
+        self.ocr_generation = 0
+        self.current_ocr_text = ""
+        self.latest_frame_ref = None
 
-        self.stream.set(cv2.CAP_PROP_FRAME_WIDTH, resolution[0])
-        self.stream.set(cv2.CAP_PROP_FRAME_HEIGHT, resolution[1])
-        self.stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    def set_current_frame(self, frame):
+        self.latest_frame_ref = frame
 
-        self.grabbed, self.frame = self.stream.read()
-        self.stopped = False
+    # ---------- EMERGENCY SOS (LONG PRESS) ----------
+    def trigger_sos(self):
+        with self.lock:
+            self.mode = "EMERGENCY_SOS"
+            self.ocr_generation += 1
 
-    def start(self):
-        threading.Thread(target=self.update, daemon=True).start()
-        return self
+        print("\n" + "!" * 70)
+        print(" 🚨 [LONG PRESS DETECTED] ===> TRIGGERING EMERGENCY SOS!")
+        print("!" * 70)
 
-    def update(self):
-        while not self.stopped:
-            if not self.stream.isOpened():
-                time.sleep(0.02)
-                continue
-            grabbed, frame = self.stream.read()
-            if grabbed and frame is not None:
-                self.grabbed = grabbed
-                self.frame = frame
-            else:
-                time.sleep(0.01)
+        self.tts.stop()
+        self.tts.speak("Emergency alert activated! Sending live location.", force=True, interrupt=True)
 
-    def read(self):
-        return self.frame
+        lat, lon = get_gps_location()
+        if lat and lon:
+            maps_link = f"https://maps.google.com/?q={lat},{lon}"
+            msg = f"🚨 EMERGENCY SOS FROM SMART CANE!\n\nUser pressed the emergency button.\n\n📍 Live Location:\n{maps_link}"
+        else:
+            msg = "🚨 EMERGENCY SOS FROM SMART CANE!\n\nUser pressed the emergency button.\n(GPS coordinates acquiring)"
 
-    def stop(self):
-        self.stopped = True
-        if self.stream.isOpened():
-            self.stream.release()
+        send_telegram_sos(msg)
+
+        time.sleep(1.0)
+        with self.lock:
+            self.mode = "NAVIGATION"
+        print("[+] Returning to Navigation Mode.")
+
+    # ---------- OCR ACTION (SINGLE / DOUBLE CLICK) ----------
+    def trigger_ocr_click(self, double=False):
+        with self.lock:
+            curr_mode = self.mode
+
+            # If already reading, single tap stops speech and returns to navigation
+            if curr_mode == "OCR_READING" and not double:
+                print("\n[⏹ STOP] Halting OCR reading. Returning to Navigation Mode...")
+                self.ocr_generation += 1
+                self.mode = "NAVIGATION"
+                self.current_ocr_text = ""
+                self.tts.stop()
+                self.tts.speak("Stopped. Navigation mode.", interrupt=True)
+                return
+
+            self.mode = "OCR_READING"
+            self.ocr_generation += 1
+            gen = self.ocr_generation
+
+        tag = "DOUBLE CLICK (RE-READ)" if double else "SINGLE CLICK (OCR)"
+        print(f"\n[📖 {tag}] ===> Capturing page & starting OCR reading...")
+        threading.Thread(target=self._run_ocr_pipeline, args=(gen,), daemon=True).start()
+
+    def _run_ocr_pipeline(self, gen):
+        self.tts.speak("Reading.", interrupt=True)
+
+        # Grab current frame from active stream
+        time.sleep(0.15)
+        frame = self.latest_frame_ref
+        if frame is None:
+            with self.lock:
+                self.mode = "NAVIGATION"
+            self.tts.speak("Camera frame unavailable. Try again.")
+            return
+
+        t0 = time.time()
+        text = self.ocr.extract_text(frame)
+        latency = (time.time() - t0) * 1000.0
+
+        with self.lock:
+            if self.ocr_generation != gen or self.mode != "OCR_READING":
+                return
+            self.current_ocr_text = text
+
+        print(f" [⚡] OCR Inference: {latency:.0f} ms | Chars: {len(text)}")
+
+        if not text:
+            print(" [ℹ] No readable text found.")
+            with self.lock:
+                self.mode = "NAVIGATION"
+            self.tts.speak("I couldn't find any text on that page.")
+            return
+
+        print("\n" + "=" * 65)
+        print(" 📄 OCR EXTRACTED TEXT:")
+        print(text)
+        print("=" * 65 + "\n")
+
+        sentences = self.tts._split(text)
+        for s in sentences:
+            with self.lock:
+                if self.ocr_generation != gen or self.mode != "OCR_READING":
+                    break
+            self.tts.speak(s)
+
+        with self.lock:
+            if self.ocr_generation == gen:
+                self.mode = "NAVIGATION"
+                print("\n[✓] Reading finished. Resumed Navigation Obstacle Detection.")
 
 
-# =========================================================
-# ---------------- MODEL & HARDWARE RESOLVER --------------
-# =========================================================
+# ==============================================================================
+# ---------------- BUTTON MULTIPLEXER (GPIO 17) --------------------------------
+# ==============================================================================
 
-def get_inference_device():
-    """Detects available hardware without hard dependency on torch."""
-    try:
-        import torch
-        if torch.cuda.is_available():
-            return "0"
-    except Exception:
-        pass
-    return "cpu"
+class HardwareButtonListener:
+    """Listens for Single Click, Double Click, and Long-Press (Hold 2s)."""
+    def __init__(self, pin, controller, hold_time=2.0, gap=0.45):
+        self.pin = pin
+        self.controller = controller
+        self.hold_time = hold_time
+        self.gap = gap
+        self.click_count = 0
+        self.timer = None
+        self.held_active = False
+        self.lock = threading.Lock()
 
+        try:
+            from gpiozero import Button
+            self.btn = Button(pin, pull_up=True, bounce_time=0.05, hold_time=self.hold_time)
+            self.btn.when_held = self._on_held
+            self.btn.when_pressed = self._on_press
+            self.btn.when_released = self._on_release
+            print(f"[OK] Hardware button multiplexer armed on GPIO {pin}.")
+        except Exception as e:
+            print(f"[!] GPIO button listener unavailable ({e}). Terminal keyboard controls active.")
+
+    def _on_held(self):
+        with self.lock:
+            self.held_active = True
+            self.click_count = 0
+            if self.timer and self.timer.is_alive():
+                self.timer.cancel()
+        self.controller.trigger_sos()
+
+    def _on_press(self):
+        with self.lock:
+            self.held_active = False
+            self.click_count += 1
+
+    def _on_release(self):
+        with self.lock:
+            if self.held_active:
+                return
+            if self.timer and self.timer.is_alive():
+                self.timer.cancel()
+            self.timer = threading.Timer(self.gap, self._dispatch)
+            self.timer.start()
+
+    def _dispatch(self):
+        with self.lock:
+            n = self.click_count
+            self.click_count = 0
+            if self.held_active:
+                return
+
+        if n == 1:
+            self.controller.trigger_ocr_click(double=False)
+        elif n >= 2:
+            self.controller.trigger_ocr_click(double=True)
+
+
+# ==============================================================================
+# ---------------- MAIN APPLICATION --------------------------------------------
+# ==============================================================================
 
 def resolve_model_path(user_path: str) -> str:
     candidates = [
         user_path,
         "weights/obstacle_yolo_best.onnx",
         "weights/obstacle_yolo_best.pt",
-        "obstacle_detector/yolo_v8_obstacles/weights/best.pt",
         "yolov8n.pt"
     ]
     for c in candidates:
@@ -451,163 +646,126 @@ def resolve_model_path(user_path: str) -> str:
     return "yolov8n.pt"
 
 
-# =========================================================
-# ---------------- MAIN FUNCTION --------------------------
-# =========================================================
+def terminal_input_thread(controller):
+    """Allows SSH / Terminal users to simulate button presses and controls."""
+    while True:
+        try:
+            cmd = input().strip().lower()
+            if cmd == "q":
+                os._exit(0)
+            elif cmd == "sos":
+                controller.trigger_sos()
+            elif cmd == "2":
+                controller.trigger_ocr_click(double=True)
+            else:
+                controller.trigger_ocr_click(double=False)
+        except Exception:
+            break
+
 
 def main():
-    parser = argparse.ArgumentParser(description="Smart AI Navigation Cane - YOLO & IoT Fusion")
-    parser.add_argument('--weights', default='weights/obstacle_yolo_best.onnx', help='Path to model weights (.onnx or .pt)')
+    parser = argparse.ArgumentParser(description="Smart AI Navigation Cane - Unified Master System")
+    parser.add_argument('--weights', default='weights/obstacle_yolo_best.onnx', help='Path to YOLO weights (.onnx or .pt)')
     parser.add_argument('--conf', type=float, default=0.35, help='Confidence threshold')
     parser.add_argument('--cam', default='0', help='Camera index or stream URL')
-    parser.add_argument('--resolution', default='640x480', help='Camera resolution WxH')
+    parser.add_argument('--resolution', default='640x480', help='Resolution WxH')
     parser.add_argument('--no-show', action='store_true', help='Run headless without GUI window')
     args = parser.parse_args()
 
-    resW, resH = args.resolution.split('x')
-    imW, imH = int(resW), int(resH)
+    resW, resH = map(int, args.resolution.split('x'))
 
-    print("\n" + "=" * 65)
-    print(" 🦯 SMART AI NAVIGATION CANE - SYSTEM STARTING")
-    print("=" * 65)
+    print("\n" + "=" * 70)
+    print(" 🦯 SMART AI NAVIGATION CANE - COMPLETE UNIFIED SYSTEM")
+    print("=" * 70)
+    print(" Active Features:")
+    print("   • Continuous YOLOv8 Obstacle Detection with 3-Zone Corridors")
+    print("   • Single Button Controls (GPIO 17):")
+    print("       - 1 Click   : Read Text (OCR) / Stop reading")
+    print("       - 2 Clicks  : Re-read Text (OCR)")
+    print("       - Hold 2s   : Emergency SOS (Telegram + GPS Location)")
+    print("   • Ultrasonic Distance Protection (<30 cm buzzer)")
+    print("   • Live GUI & Real-Time Terminal Status Interface")
+    print("=" * 70 + "\n")
 
-    # 1. Bootstrap Reading Subsystem & Detector Controller
-    detector = DetectorController(tts=None)
-    try:
-        manager, tts = init_reader_subsystem(detector_controller=detector)
-        detector.tts = tts
-    except Exception as e:
-        print(f"[!] Reader subsystem init note: {e}")
-        manager, tts = None, None
+    # 1. Initialize Subsystems
+    tts = UnifiedAudioEngine()
+    ocr = RapidOCRExtractor()
+    controller = MasterCaneController(tts, ocr)
+    HardwareButtonListener(pin=BUTTON_PIN, controller=controller)
 
-    # Dedicated OCR Button Subsystem (Pin 27, 4-state state machine)
-    ocr_manager, ocr_button = None, None
-    if manager and manager.reader and tts:
-        try:
-            ocr_button = OCRButtonController(pin=Config.OCR_BUTTON_PIN)
-            ocr_manager = OCRModeManager(
-                page_reader=manager.reader,
-                tts=tts,
-                button=ocr_button,
-                detector_controller=detector,
-                mode_manager=manager,
-            )
-            ocr_manager.start()
-            print(f"[+] Dedicated OCR Button Subsystem armed on GPIO {Config.OCR_BUTTON_PIN}")
-        except Exception as e:
-            print(f"[!] OCR subsystem init note: {e}")
-
-    # Auxiliary / Fallback Audio Engine
-    audio_announcer = AsyncAudioAnnouncer(cooldown=3.0)
-    if not (detector and detector.tts):
-        audio_announcer.speak("Smart AI Cane active. Audio connected.", force=True)
+    # Start background keyboard thread
+    threading.Thread(target=terminal_input_thread, args=(controller,), daemon=True).start()
 
     # 2. Load YOLO Model
     model_file = resolve_model_path(args.weights)
-    print(f"[+] Loading Detection Model: {model_file}")
+    print(f"[+] Loading YOLO Obstacle Model: {model_file}")
     model = YOLO(model_file)
-    device = get_inference_device()
-    print(f"[+] Hardware Accelerator   : {device} ({'GPU Mode' if device == '0' else 'CPU Mode'})")
 
-    # 3. Start Video Stream
-    cam_index = int(args.cam) if str(args.cam).isdigit() else str(args.cam)
-    print(f"[+] Initializing Camera     : {cam_index}")
-    videostream = VideoStream(src=cam_index, resolution=(imW, imH)).start()
+    # 3. Start Camera Stream
+    print(f"[+] Connecting Camera Index: {args.cam} ({resW}x{resH})...")
+    videostream = CameraVideoStream(src=args.cam, resolution=(resW, resH)).start()
     time.sleep(1.0)
+
+    tts.speak("Smart Cane system fully activated. Navigation ready.", force=True)
 
     frame_count = 0
     distance = -1
-    last_sos_time = 0.0
+    last_terminal_print = 0.0
     last_ultrasonic_speech = 0.0
     fps_history = []
-
-    print("\n[✓] SYSTEM ONLINE & MONITORING!")
-    print("    Press [q] or [ESC] on screen to quit.\n")
 
     try:
         while True:
             t0 = time.perf_counter()
-            frame1 = videostream.read()
-            if frame1 is None:
+            frame = videostream.read()
+            if frame is None:
                 time.sleep(0.01)
                 continue
 
-            frame = frame1.copy()
             frame_count += 1
+            controller.set_current_frame(frame)
 
-            # -----------------------------------------------------
-            # 1. Ultrasonic Sensor Reading (Every 4 frames)
-            # -----------------------------------------------------
+            # ------------------------------------------------------------------
+            # 1. Ultrasonic Sensor (<30 cm Critical Hazard)
+            # ------------------------------------------------------------------
             if frame_count % 4 == 0:
                 distance = get_distance()
 
-            # -----------------------------------------------------
-            # 2. SOS Emergency Button Check
-            # -----------------------------------------------------
-            if HAS_RPI_GPIO and GPIO.input(BUTTON) == 0:
-                current_time = time.time()
-                if current_time - last_sos_time > 15:
-                    print("\n🚨 SOS BUTTON PRESSED! Sending emergency alerts...")
-                    audio_announcer.speak("Emergency alert activated! Sending live location.", force=True)
-
-                    lat, lon = get_gps_location()
-                    if lat and lon:
-                        maps_link = f"https://maps.google.com/?q={lat},{lon}"
-                        message = f"🚨 EMERGENCY ALERT!\n\nUser pressed the SOS button.\n\n📍 Live Location:\n{maps_link}"
-                    else:
-                        message = "🚨 EMERGENCY ALERT!\n\nUser pressed the SOS button.\n(GPS location pending)"
-
-                    send_telegram_message(message)
-                    last_sos_time = current_time
-
-            # -----------------------------------------------------
-            # 3. Ultrasonic Close Obstacle Priority Check (< 30 cm)
-            # -----------------------------------------------------
             if distance != -1 and distance < 30:
                 if HAS_RPI_GPIO:
-                    GPIO.output(BUZZER, GPIO.HIGH)
-
-                current_time = time.time()
-                if (current_time - last_ultrasonic_speech) > 4.0:
-                    alert_msg = f"Stop! Obstacle very close at {int(distance)} centimeters!"
-                    if detector and detector.tts:
-                        detector.send_alert(alert_msg)
-                    else:
-                        audio_announcer.speak(alert_msg, force=True)
-                    last_ultrasonic_speech = current_time
+                    GPIO.output(BUZZER_PIN, GPIO.HIGH)
+                now = time.time()
+                if (now - last_ultrasonic_speech) > 4.0:
+                    tts.speak(f"Stop! Obstacle very close at {int(distance)} centimeters!", force=True)
+                    last_ultrasonic_speech = now
             else:
                 if HAS_RPI_GPIO:
-                    GPIO.output(BUZZER, GPIO.LOW)
+                    GPIO.output(BUZZER_PIN, GPIO.LOW)
 
-            # -----------------------------------------------------
-            # 4. YOLO Object & Obstacle Detection
-            # -----------------------------------------------------
-            results = model(
-                frame,
-                conf=args.conf,
-                imgsz=640,
-                device=device,
-                verbose=False
-            )[0]
+            # ------------------------------------------------------------------
+            # 2. YOLO Obstacle Detection (Active when in NAVIGATION mode)
+            # ------------------------------------------------------------------
+            alerts = []
+            if controller.mode == "NAVIGATION":
+                results = model(
+                    frame,
+                    conf=args.conf,
+                    imgsz=640,
+                    verbose=False
+                )[0]
 
-            # -----------------------------------------------------
-            # 5. Spatial Navigation Corridors & Priority Alerts
-            # -----------------------------------------------------
-            alerts = analyze_navigation_corridors(imW, imH, results.boxes, results.names)
+                alerts = analyze_navigation_corridors(resW, resH, results.boxes, results.names)
 
-            # Voice announcements for camera obstacles (if ultrasonic is not actively alarming)
-            if alerts and (distance == -1 or distance >= 30):
-                top_hazard = alerts[0]
-                if top_hazard["urgency"] >= 2:  # Warning or Critical
-                    voice_msg = generate_voice_alert(top_hazard)
-                    if detector and detector.tts:
-                        detector.send_alert(voice_msg)
-                    else:
-                        audio_announcer.speak(voice_msg)
+                # Announce hazards if ultrasonic is not active
+                if alerts and (distance == -1 or distance >= 30):
+                    top_hazard = alerts[0]
+                    if top_hazard["urgency"] >= 2:
+                        voice_msg = generate_voice_alert(top_hazard)
+                        tts.speak(voice_msg, cooldown=3.0)
 
-            # -----------------------------------------------------
-            # 6. FPS Calculation
-            # -----------------------------------------------------
+            # ------------------------------------------------------------------
+            # 3. Compute FPS & Terminal Interface
+            # ------------------------------------------------------------------
             dt = time.perf_counter() - t0
             fps = 1.0 / max(dt, 1e-4)
             fps_history.append(fps)
@@ -615,99 +773,82 @@ def main():
                 fps_history.pop(0)
             avg_fps = sum(fps_history) / len(fps_history)
 
-            # -----------------------------------------------------
-            # 7. Draw Visual Corridor HUD & Annotations
-            # -----------------------------------------------------
-            line1 = int(imW * 0.33)
-            line2 = int(imW * 0.66)
+            # Print status to terminal once every 1.2 seconds
+            now = time.time()
+            if (now - last_terminal_print) > 1.2:
+                dist_info = f"{int(distance)}cm" if distance != -1 else "--"
+                if controller.mode == "NAVIGATION":
+                    if alerts:
+                        top = alerts[0]
+                        hazard_str = f"⚠️ [{top['label'].upper()}] in {top['zone']} ({top['proximity']})"
+                    else:
+                        hazard_str = "🟢 Path Clear"
+                    print(f"\r[NAVIGATION] FPS: {avg_fps:.1f} | Dist: {dist_info} | {hazard_str} | Hazards: {len(alerts)}     ", end="", flush=True)
+                elif controller.mode == "OCR_READING":
+                    print(f"\r[OCR READING] Processing page text... (Tap button to cancel)                       ", end="", flush=True)
+                elif controller.mode == "EMERGENCY_SOS":
+                    print(f"\r[EMERGENCY SOS] 🚨 Sending GPS location to Telegram...                           ", end="", flush=True)
+                last_terminal_print = now
 
-            # Corridor guide lines
-            cv2.line(frame, (line1, 0), (line1, imH), (0, 255, 255), 1)
-            cv2.line(frame, (line2, 0), (line2, imH), (0, 255, 255), 1)
-
-            # Top Status Banner
-            cv2.rectangle(frame, (0, 0), (imW, 34), (20, 20, 20), -1)
-            cv2.putText(frame, "LEFT", (15, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1)
-            cv2.putText(frame, "CENTER (DIRECT PATH)", (line1 + 10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 140, 255), 2)
-            cv2.putText(frame, "RIGHT", (line2 + 15, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1)
-
-            dist_str = f"Dist: {int(distance)}cm" if distance != -1 else "Dist: --"
-            stat_tag = f"FPS: {avg_fps:.1f} | {dist_str}"
-            cv2.putText(frame, stat_tag, (imW - 170, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 180), 1)
-
-            # Draw detected bounding boxes
-            for a in alerts:
-                x1, y1, x2, y2 = a["bbox"]
-                color = (0, 0, 255) if a["urgency"] == 3 else ((0, 165, 255) if a["urgency"] == 2 else (0, 220, 0))
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-
-                label_txt = f"{a['label'].upper()} [{a['zone']}] {a['conf']*100:.0f}%"
-                (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-                cv2.rectangle(frame, (x1, max(0, y1 - th - 6)), (x1 + tw + 6, y1), color, -1)
-                cv2.putText(frame, label_txt, (x1 + 3, y1 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
-
-            # Bottom Alert Bar
-            cv2.rectangle(frame, (0, imH - 35), (imW, imH), (15, 15, 15), -1)
-            if distance != -1 and distance < 30:
-                msg = f">> DANGER: OBJECT {int(distance)}cm CLOSE (BUZZER ACTIVE) <<"
-                bcol = (0, 0, 255)
-            elif alerts:
-                top = alerts[0]
-                msg = f">> {top['label'].upper()} in {top['zone']} - {top['proximity']} <<"
-                bcol = (0, 0, 255) if top["urgency"] == 3 else ((0, 180, 255) if top["urgency"] == 2 else (100, 220, 100))
-            else:
-                msg = ">> PATH CLEAR - Safe to proceed <<"
-                bcol = (0, 255, 100)
-
-            cv2.putText(frame, msg, (15, imH - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.55, bcol, 2, cv2.LINE_AA)
-
-            # -----------------------------------------------------
-            # 8. Render Frame / Handle Headless
-            # -----------------------------------------------------
+            # ------------------------------------------------------------------
+            # 4. GUI Window HUD Overlay
+            # ------------------------------------------------------------------
             if not args.no_show:
+                display_frame = frame.copy()
+                line1 = int(resW * 0.33)
+                line2 = int(resW * 0.66)
+
+                # Draw corridor lines
+                cv2.line(display_frame, (line1, 0), (line1, resH), (0, 255, 255), 1)
+                cv2.line(display_frame, (line2, 0), (line2, resH), (0, 255, 255), 1)
+
+                # Status Header
+                cv2.rectangle(display_frame, (0, 0), (resW, 32), (18, 18, 18), -1)
+                mode_color = (0, 255, 120) if controller.mode == "NAVIGATION" else ((0, 220, 255) if controller.mode == "OCR_READING" else (0, 0, 255))
+                cv2.putText(display_frame, f"MODE: {controller.mode}", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, mode_color, 2)
+                cv2.putText(display_frame, f"FPS: {avg_fps:.1f} | Dist: {dist_info}", (resW - 170, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 255, 255), 1)
+
+                # Draw detected obstacle boxes
+                for a in alerts:
+                    x1, y1, x2, y2 = a["bbox"]
+                    color = (0, 0, 255) if a["urgency"] == 3 else ((0, 165, 255) if a["urgency"] == 2 else (0, 220, 0))
+                    cv2.rectangle(display_frame, (x1, y1), (x2, y2), color, 2)
+                    tag = f"{a['label'].upper()} ({a['conf']*100:.0f}%)"
+                    cv2.putText(display_frame, tag, (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+
+                # Bottom Info Bar
+                cv2.rectangle(display_frame, (0, resH - 30), (resW, resH), (15, 15, 15), -1)
+                if controller.mode == "OCR_READING" and controller.current_ocr_text:
+                    preview_txt = controller.current_ocr_text[:60] + "..." if len(controller.current_ocr_text) > 60 else controller.current_ocr_text
+                    cv2.putText(display_frame, f"OCR: {preview_txt}", (10, resH - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
+                elif alerts:
+                    top = alerts[0]
+                    cv2.putText(display_frame, f">> {top['label'].upper()} in {top['zone']} - {top['proximity']}", (10, resH - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 180, 255), 1)
+                else:
+                    cv2.putText(display_frame, ">> PATH CLEAR - Safe to proceed", (10, resH - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 100), 1)
+
                 try:
-                    cv2.imshow('🦯 Smart AI Navigation Cane', frame)
-                    if cv2.waitKey(1) == ord('q'):
+                    cv2.imshow('🦯 Smart AI Navigation Cane - Live Vision', display_frame)
+                    if cv2.waitKey(1) & 0xFF == ord('q'):
                         break
                 except Exception:
                     args.no_show = True
 
-            if args.no_show:
-                if alerts:
-                    top = alerts[0]
-                    print(f"\r[ALERT] {top['label'].upper()} in {top['zone']} ({top['proximity']}) | {dist_str} | FPS: {avg_fps:.1f}   ", end="", flush=True)
-
-            # Regulate frame rate based on mode (15 FPS navigation vs 2 FPS reading)
-            time.sleep(detector.frame_delay())
+            time.sleep(0.01)
 
     except KeyboardInterrupt:
-        print("\n[*] Stopping Smart Cane System...")
-
-    # =========================================================
-    # ---------------- CLEANUP --------------------------------
-    # =========================================================
-
-    print("[+] Cleaning up resources...")
-    if ocr_manager:
-        try:
-            ocr_manager.handle_click(4)
-        except Exception:
-            pass
-    audio_announcer.speak("Smart cane system shutting down.", force=True)
-    time.sleep(0.8)
-    audio_announcer.stop()
-
-    videostream.stop()
-    cv2.destroyAllWindows()
-
-    if HAS_RPI_GPIO:
-        try:
-            GPIO.output(BUZZER, GPIO.LOW)
-            GPIO.cleanup()
-        except Exception:
-            pass
-
-    print("[✓] System shut down cleanly.")
+        print("\n[*] Exiting Smart Cane System...")
+    finally:
+        tts.stop()
+        videostream.stop()
+        cv2.destroyAllWindows()
+        if HAS_RPI_GPIO:
+            try:
+                GPIO.output(BUZZER_PIN, GPIO.LOW)
+                GPIO.cleanup()
+            except Exception:
+                pass
+        print("\n[✓] System shut down cleanly.")
 
 
 if __name__ == '__main__':
