@@ -12,6 +12,7 @@ Integrated Capabilities:
      - Single Click  : Triggers OCR reading from live camera stream (or stops speech)
      - Double Click  : Re-captures and re-reads page
      - Hold 2.0s     : EMERGENCY SOS (Telegram alert + GPS Google Maps link)
+     - Dual-Engine Fallback: gpiozero with automatic RPi.GPIO polling fallback
   3. Visual & Terminal Display:
      - Live GUI window with corridor lines, bounding boxes, distance, and FPS
      - Live Terminal HUD displaying detection status, hazards, distance, and OCR transcripts
@@ -64,14 +65,13 @@ BUZZER_PIN = int(os.getenv("SC_BUZZER_PIN", "18"))   # Active Buzzer
 BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "8781158016:AAEw_jaSW7kqGpDOIJPd9A9d98CcEzT254I")
 CHAT_ID   = os.getenv("SC_CHAT_ID", "6019364300")
 
-# Setup Raspberry Pi GPIO
+# Setup Raspberry Pi GPIO (Ultrasonic & Buzzer ONLY; Button is configured cleanly in ButtonListener)
 if HAS_RPI_GPIO:
     try:
         GPIO.setmode(GPIO.BCM)
         GPIO.setwarnings(False)
         GPIO.setup(TRIG_PIN, GPIO.OUT)
         GPIO.setup(ECHO_PIN, GPIO.IN)
-        GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
         GPIO.setup(BUZZER_PIN, GPIO.OUT)
         GPIO.output(BUZZER_PIN, GPIO.LOW)
     except Exception as e:
@@ -569,11 +569,16 @@ class MasterCaneController:
 
 
 # ==============================================================================
-# ---------------- BUTTON MULTIPLEXER (GPIO 17) --------------------------------
+# ---------------- DUAL-ENGINE BUTTON LISTENER (GPIO 17) -----------------------
 # ==============================================================================
 
 class HardwareButtonListener:
-    """Listens for Single Click, Double Click, and Long-Press (Hold 2s)."""
+    """
+    Fail-safe multiplexed button handler for GPIO 17:
+      1. Tries gpiozero.Button (native event callbacks).
+      2. If gpiozero fails or pin is blocked, falls back to direct RPi.GPIO polling.
+      3. Guaranteed to capture presses, releases, and 2-second holds.
+    """
     def __init__(self, pin, controller, hold_time=2.0, gap=0.45):
         self.pin = pin
         self.controller = controller
@@ -583,18 +588,72 @@ class HardwareButtonListener:
         self.timer = None
         self.held_active = False
         self.lock = threading.Lock()
+        self.running = True
+        self.active_backend = None
+        self.btn = None
 
+        # Method 1: Try gpiozero
         try:
             from gpiozero import Button
             self.btn = Button(pin, pull_up=True, bounce_time=0.05, hold_time=self.hold_time)
             self.btn.when_held = self._on_held
             self.btn.when_pressed = self._on_press
             self.btn.when_released = self._on_release
-            print(f"[OK] Hardware button multiplexer armed on GPIO {pin}.")
-        except Exception as e:
-            print(f"[!] GPIO button listener unavailable ({e}). Terminal keyboard controls active.")
+            self.active_backend = "gpiozero"
+            print(f"[OK] Hardware button multiplexer armed on GPIO {pin} (gpiozero).")
+            return
+        except Exception as e1:
+            print(f"[ℹ] gpiozero button note: {e1}. Starting fail-safe RPi.GPIO poller...")
+
+        # Method 2: Fail-safe RPi.GPIO Polling Thread
+        try:
+            import RPi.GPIO as GPIO
+            GPIO.setmode(GPIO.BCM)
+            GPIO.setup(pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+            self.active_backend = "rpi_gpio_poller"
+            self.poll_thread = threading.Thread(target=self._rpi_gpio_poll_loop, daemon=True)
+            self.poll_thread.start()
+            print(f"[OK] Hardware button multiplexer armed on GPIO {pin} (RPi.GPIO poller).")
+        except Exception as e2:
+            print(f"[!] Both button backends failed ({e2}). Terminal keyboard simulation active.")
+
+    def _rpi_gpio_poll_loop(self):
+        """Dedicated high-frequency poller (66 Hz) for reliable physical switch detection."""
+        import RPi.GPIO as GPIO
+        prev_state = 1
+        press_start = 0.0
+        held_fired = False
+
+        while self.running:
+            try:
+                curr_state = GPIO.input(self.pin)
+            except Exception:
+                break
+
+            now = time.time()
+
+            # Button Pressed (Active-LOW: 1 -> 0)
+            if prev_state == 1 and curr_state == 0:
+                press_start = now
+                held_fired = False
+                self._on_press()
+
+            # Button Continuously Held Down
+            elif curr_state == 0 and not held_fired:
+                if (now - press_start) >= self.hold_time:
+                    held_fired = True
+                    self._on_held()
+
+            # Button Released (0 -> 1)
+            elif prev_state == 0 and curr_state == 1:
+                if not held_fired:
+                    self._on_release()
+
+            prev_state = curr_state
+            time.sleep(0.015)
 
     def _on_held(self):
+        print(f"\n[👉 BUTTON HELD 2s] Triggering Emergency SOS on GPIO {self.pin}!")
         with self.lock:
             self.held_active = True
             self.click_count = 0
@@ -603,6 +662,7 @@ class HardwareButtonListener:
         self.controller.trigger_sos()
 
     def _on_press(self):
+        print(f"\n[👉 BUTTON CLICK DETECTED] Pin: GPIO {self.pin}")
         with self.lock:
             self.held_active = False
             self.click_count += 1
@@ -627,6 +687,9 @@ class HardwareButtonListener:
             self.controller.trigger_ocr_click(double=False)
         elif n >= 2:
             self.controller.trigger_ocr_click(double=True)
+
+    def stop(self):
+        self.running = False
 
 
 # ==============================================================================
@@ -679,19 +742,22 @@ def main():
     print("=" * 70)
     print(" Active Features:")
     print("   • Continuous YOLOv8 Obstacle Detection with 3-Zone Corridors")
-    print("   • Single Button Controls (GPIO 17):")
+    print(f"   • Multifunction Button on GPIO {BUTTON_PIN}:")
     print("       - 1 Click   : Read Text (OCR) / Stop reading")
     print("       - 2 Clicks  : Re-read Text (OCR)")
     print("       - Hold 2s   : Emergency SOS (Telegram + GPS Location)")
     print("   • Ultrasonic Distance Protection (<30 cm buzzer)")
-    print("   • Live GUI & Real-Time Terminal Status Interface")
+    print("   • Live Visual & Terminal HUD Status Interface")
     print("=" * 70 + "\n")
 
     # 1. Initialize Subsystems
     tts = UnifiedAudioEngine()
     ocr = RapidOCRExtractor()
     controller = MasterCaneController(tts, ocr)
-    HardwareButtonListener(pin=BUTTON_PIN, controller=controller)
+
+    # Keep listener persistent so garbage collection doesn't drop it
+    button_listener = HardwareButtonListener(pin=BUTTON_PIN, controller=controller)
+    controller.button_listener = button_listener
 
     # Start background keyboard thread
     threading.Thread(target=terminal_input_thread, args=(controller,), daemon=True).start()
@@ -839,6 +905,7 @@ def main():
     except KeyboardInterrupt:
         print("\n[*] Exiting Smart Cane System...")
     finally:
+        button_listener.stop()
         tts.stop()
         videostream.stop()
         cv2.destroyAllWindows()
