@@ -3,19 +3,23 @@
 SMART AI NAVIGATION CANE - COMPLETE UNIFIED MASTER SYSTEM
 ================================================================================
 Integrated Capabilities:
-  1. Real-Time Obstacle Detection:
+  1. Real-Time Obstacle Detection (Navigation Mode):
      - YOLOv8 (ONNX / PyTorch) real-time inference with spatial corridor analysis
      - Left | Center Path (Direct Hazard) | Right 3-zone collision prediction
      - Directional spoken hazard announcements via non-blocking TTS
      - Ultrasonic HC-SR04 close-hazard detection (<30 cm) + Active Buzzer
-  2. Single-Button Multiplexing (GPIO 17):
-     - Single Click  : Triggers OCR reading from live camera stream (or stops speech)
-     - Double Click  : Re-captures and re-reads page
+  2. OCR Reading Mode (Suspends Obstacle Detection while active):
+     - Activated on button tap (or Enter key)
+     - Completely pauses YOLO obstacle detection and hazard alerts
+     - Silences ultrasonic alerts & buzzer to give full focus to reading
+     - Captures sharpest frame, extracts text with RapidOCR
+     - Speaks sentences aloud sentence-by-sentence
+     - Reading terminates when speech completes OR when user taps button to stop
+     - On termination, automatically restores Navigation Mode and resumes obstacle detection
+  3. Single-Button Multiplexing (GPIO 17):
+     - Single Click  : Start OCR Reading / Stop reading and return to navigation
+     - Double Click  : Quick re-read page
      - Hold 2.0s     : EMERGENCY SOS (Telegram alert + GPS Google Maps link)
-     - Dual-Engine Fallback: gpiozero with automatic RPi.GPIO polling fallback
-  3. Visual & Terminal Display:
-     - Live GUI window with corridor lines, bounding boxes, distance, and FPS
-     - Live Terminal HUD displaying detection status, hazards, distance, and OCR transcripts
 ================================================================================
 """
 
@@ -65,7 +69,7 @@ BUZZER_PIN = int(os.getenv("SC_BUZZER_PIN", "18"))   # Active Buzzer
 BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "8781158016:AAEw_jaSW7kqGpDOIJPd9A9d98CcEzT254I")
 CHAT_ID   = os.getenv("SC_CHAT_ID", "6019364300")
 
-# Setup Raspberry Pi GPIO (Ultrasonic & Buzzer ONLY; Button is configured cleanly in ButtonListener)
+# Setup Raspberry Pi GPIO (Ultrasonic & Buzzer; Button is managed in HardwareButtonListener)
 if HAS_RPI_GPIO:
     try:
         GPIO.setmode(GPIO.BCM)
@@ -180,6 +184,15 @@ class UnifiedAudioEngine:
 
     def is_speaking(self):
         return self._is_speaking or not self.queue.empty()
+
+    def wait_until_done(self, timeout=None):
+        start = time.time()
+        while self.is_speaking():
+            if self.stop_event.is_set():
+                break
+            if timeout and (time.time() - start) > timeout:
+                break
+            time.sleep(0.08)
 
     def speak(self, text: str, interrupt: bool = False, force: bool = False, cooldown: float = 2.5):
         if not text or not text.strip():
@@ -454,9 +467,9 @@ def generate_voice_alert(alert):
 class MasterCaneController:
     """
     Coordinates:
-      - YOLO Obstacle Detection
-      - OCR Reading Mode
-      - Emergency SOS
+      - NAVIGATION Mode: YOLO Obstacle Detection active
+      - OCR_READING Mode: Obstacle Detection suspended, text reading aloud
+      - EMERGENCY_SOS Mode: Instant alert + GPS live location
     """
     def __init__(self, tts, ocr):
         self.tts = tts
@@ -495,45 +508,61 @@ class MasterCaneController:
         time.sleep(1.0)
         with self.lock:
             self.mode = "NAVIGATION"
-        print("[+] Returning to Navigation Mode.")
+        print("[+] Returning to Navigation Mode. Obstacle detection active.")
 
     # ---------- OCR ACTION (SINGLE / DOUBLE CLICK) ----------
     def trigger_ocr_click(self, double=False):
         with self.lock:
             curr_mode = self.mode
 
-            # If already reading, single tap stops speech and returns to navigation
+            # If already reading, clicking terminates reading immediately and resumes navigation
             if curr_mode == "OCR_READING" and not double:
-                print("\n[⏹ STOP] Halting OCR reading. Returning to Navigation Mode...")
+                print("\n[⏹ STOP] Terminating OCR Reading Mode...")
                 self.ocr_generation += 1
                 self.mode = "NAVIGATION"
                 self.current_ocr_text = ""
                 self.tts.stop()
-                self.tts.speak("Stopped. Navigation mode.", interrupt=True)
+                self.tts.speak("Reading stopped. Navigation mode resumed.", interrupt=True)
+                print("[✓] Obstacle detection resumed.")
                 return
 
             self.mode = "OCR_READING"
             self.ocr_generation += 1
             gen = self.ocr_generation
 
-        tag = "DOUBLE CLICK (RE-READ)" if double else "SINGLE CLICK (OCR)"
-        print(f"\n[📖 {tag}] ===> Capturing page & starting OCR reading...")
+        tag = "DOUBLE CLICK (RE-READ)" if double else "SINGLE CLICK (START OCR)"
+        print(f"\n[📖 {tag}] ===> Suspending Obstacle Detection. Starting OCR Reading Mode...")
         threading.Thread(target=self._run_ocr_pipeline, args=(gen,), daemon=True).start()
 
     def _run_ocr_pipeline(self, gen):
         self.tts.speak("Reading.", interrupt=True)
 
-        # Grab current frame from active stream
-        time.sleep(0.15)
-        frame = self.latest_frame_ref
-        if frame is None:
+        # 1. Grab sharpest burst frame from stream
+        frames = []
+        for _ in range(3):
+            f = self.latest_frame_ref
+            if f is not None:
+                frames.append(f)
+            time.sleep(0.08)
+
+        if not frames:
             with self.lock:
                 self.mode = "NAVIGATION"
-            self.tts.speak("Camera frame unavailable. Try again.")
+            self.tts.speak("Camera frame unavailable. Resuming navigation.")
+            print("[!] Camera frame unavailable. Navigation resumed.")
             return
 
+        best_frame = frames[-1]
+        best_score = -1.0
+        for f in frames:
+            gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+            score = cv2.Laplacian(gray, cv2.CV_64F).var()
+            if score > best_score:
+                best_score = score
+                best_frame = f
+
         t0 = time.time()
-        text = self.ocr.extract_text(frame)
+        text = self.ocr.extract_text(best_frame)
         latency = (time.time() - t0) * 1000.0
 
         with self.lock:
@@ -541,13 +570,17 @@ class MasterCaneController:
                 return
             self.current_ocr_text = text
 
-        print(f" [⚡] OCR Inference: {latency:.0f} ms | Chars: {len(text)}")
+        print(f" [⚡] OCR Inference: {latency:.0f} ms | Focus Score: {best_score:.1f} | Chars: {len(text)}")
 
         if not text:
             print(" [ℹ] No readable text found.")
-            with self.lock:
-                self.mode = "NAVIGATION"
             self.tts.speak("I couldn't find any text on that page.")
+            # Wait for message to speak before switching back to navigation
+            self.tts.wait_until_done(timeout=4.0)
+            with self.lock:
+                if self.ocr_generation == gen:
+                    self.mode = "NAVIGATION"
+                    print("\n[✓] Navigation Mode Resumed. Obstacle detection active.")
             return
 
         print("\n" + "=" * 65)
@@ -562,10 +595,18 @@ class MasterCaneController:
                     break
             self.tts.speak(s)
 
+        # Stay in OCR_READING mode until reading finishes or user stops it
+        while self.tts.is_speaking():
+            with self.lock:
+                if self.ocr_generation != gen or self.mode != "OCR_READING":
+                    break
+            time.sleep(0.1)
+
         with self.lock:
-            if self.ocr_generation == gen:
+            if self.ocr_generation == gen and self.mode == "OCR_READING":
                 self.mode = "NAVIGATION"
-                print("\n[✓] Reading finished. Resumed Navigation Obstacle Detection.")
+                print("\n[✓] Reading completed. Navigation Mode Resumed. Obstacle detection active.")
+                self.tts.speak("Reading finished. Navigation mode.", interrupt=True)
 
 
 # ==============================================================================
@@ -746,6 +787,7 @@ def main():
     print("       - 1 Click   : Read Text (OCR) / Stop reading")
     print("       - 2 Clicks  : Re-read Text (OCR)")
     print("       - Hold 2s   : Emergency SOS (Telegram + GPS Location)")
+    print("   • Reading Mode isolates OCR: Obstacle detection pauses while reading!")
     print("   • Ultrasonic Distance Protection (<30 cm buzzer)")
     print("   • Live Visual & Terminal HUD Status Interface")
     print("=" * 70 + "\n")
@@ -791,9 +833,40 @@ def main():
             frame_count += 1
             controller.set_current_frame(frame)
 
-            # ------------------------------------------------------------------
-            # 1. Ultrasonic Sensor (<30 cm Critical Hazard)
-            # ------------------------------------------------------------------
+            # ==================================================================
+            # ISOLATION GATE: IF IN OCR_READING OR EMERGENCY_SOS,
+            # SUSPEND ALL OBSTACLE DETECTION AND ULTRASONIC SENSORS!
+            # ==================================================================
+            if controller.mode != "NAVIGATION":
+                if HAS_RPI_GPIO:
+                    GPIO.output(BUZZER_PIN, GPIO.LOW)
+
+                now = time.time()
+                if (now - last_terminal_print) > 1.0:
+                    if controller.mode == "OCR_READING":
+                        print(f"\r[📖 OCR READING ACTIVE] Obstacle detection suspended. Tap button to stop...   ", end="", flush=True)
+                    elif controller.mode == "EMERGENCY_SOS":
+                        print(f"\r[🚨 EMERGENCY SOS ACTIVE] Sending live GPS coordinates to Telegram...             ", end="", flush=True)
+                    last_terminal_print = now
+
+                # Render GUI banner if visual window is active
+                if not args.no_show:
+                    display_frame = frame.copy()
+                    cv2.rectangle(display_frame, (0, 0), (resW, 36), (15, 15, 15), -1)
+                    cv2.putText(display_frame, "MODE: OCR READING (OBSTACLE DETECTION PAUSED)", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 2)
+                    try:
+                        cv2.imshow('🦯 Smart AI Navigation Cane - Live Vision', display_frame)
+                        if cv2.waitKey(1) & 0xFF == ord('q'):
+                            break
+                    except Exception:
+                        args.no_show = True
+
+                time.sleep(0.03)
+                continue
+
+            # ==================================================================
+            # 1. Ultrasonic Sensor (<30 cm Critical Hazard) - NAVIGATION ONLY
+            # ==================================================================
             if frame_count % 4 == 0:
                 distance = get_distance()
 
@@ -808,30 +881,28 @@ def main():
                 if HAS_RPI_GPIO:
                     GPIO.output(BUZZER_PIN, GPIO.LOW)
 
-            # ------------------------------------------------------------------
-            # 2. YOLO Obstacle Detection (Active when in NAVIGATION mode)
-            # ------------------------------------------------------------------
-            alerts = []
-            if controller.mode == "NAVIGATION":
-                results = model(
-                    frame,
-                    conf=args.conf,
-                    imgsz=640,
-                    verbose=False
-                )[0]
+            # ==================================================================
+            # 2. YOLO Obstacle Detection - NAVIGATION ONLY
+            # ==================================================================
+            results = model(
+                frame,
+                conf=args.conf,
+                imgsz=640,
+                verbose=False
+            )[0]
 
-                alerts = analyze_navigation_corridors(resW, resH, results.boxes, results.names)
+            alerts = analyze_navigation_corridors(resW, resH, results.boxes, results.names)
 
-                # Announce hazards if ultrasonic is not active
-                if alerts and (distance == -1 or distance >= 30):
-                    top_hazard = alerts[0]
-                    if top_hazard["urgency"] >= 2:
-                        voice_msg = generate_voice_alert(top_hazard)
-                        tts.speak(voice_msg, cooldown=3.0)
+            # Announce hazards if ultrasonic is not active
+            if alerts and (distance == -1 or distance >= 30):
+                top_hazard = alerts[0]
+                if top_hazard["urgency"] >= 2:
+                    voice_msg = generate_voice_alert(top_hazard)
+                    tts.speak(voice_msg, cooldown=3.0)
 
-            # ------------------------------------------------------------------
+            # ==================================================================
             # 3. Compute FPS & Terminal Interface
-            # ------------------------------------------------------------------
+            # ==================================================================
             dt = time.perf_counter() - t0
             fps = 1.0 / max(dt, 1e-4)
             fps_history.append(fps)
@@ -839,26 +910,20 @@ def main():
                 fps_history.pop(0)
             avg_fps = sum(fps_history) / len(fps_history)
 
-            # Print status to terminal once every 1.2 seconds
             now = time.time()
             if (now - last_terminal_print) > 1.2:
                 dist_info = f"{int(distance)}cm" if distance != -1 else "--"
-                if controller.mode == "NAVIGATION":
-                    if alerts:
-                        top = alerts[0]
-                        hazard_str = f"⚠️ [{top['label'].upper()}] in {top['zone']} ({top['proximity']})"
-                    else:
-                        hazard_str = "🟢 Path Clear"
-                    print(f"\r[NAVIGATION] FPS: {avg_fps:.1f} | Dist: {dist_info} | {hazard_str} | Hazards: {len(alerts)}     ", end="", flush=True)
-                elif controller.mode == "OCR_READING":
-                    print(f"\r[OCR READING] Processing page text... (Tap button to cancel)                       ", end="", flush=True)
-                elif controller.mode == "EMERGENCY_SOS":
-                    print(f"\r[EMERGENCY SOS] 🚨 Sending GPS location to Telegram...                           ", end="", flush=True)
+                if alerts:
+                    top = alerts[0]
+                    hazard_str = f"⚠️ [{top['label'].upper()}] in {top['zone']} ({top['proximity']})"
+                else:
+                    hazard_str = "🟢 Path Clear"
+                print(f"\r[NAVIGATION] FPS: {avg_fps:.1f} | Dist: {dist_info} | {hazard_str} | Hazards: {len(alerts)}     ", end="", flush=True)
                 last_terminal_print = now
 
-            # ------------------------------------------------------------------
+            # ==================================================================
             # 4. GUI Window HUD Overlay
-            # ------------------------------------------------------------------
+            # ==================================================================
             if not args.no_show:
                 display_frame = frame.copy()
                 line1 = int(resW * 0.33)
@@ -870,8 +935,7 @@ def main():
 
                 # Status Header
                 cv2.rectangle(display_frame, (0, 0), (resW, 32), (18, 18, 18), -1)
-                mode_color = (0, 255, 120) if controller.mode == "NAVIGATION" else ((0, 220, 255) if controller.mode == "OCR_READING" else (0, 0, 255))
-                cv2.putText(display_frame, f"MODE: {controller.mode}", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, mode_color, 2)
+                cv2.putText(display_frame, f"MODE: NAVIGATION", (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 120), 2)
                 cv2.putText(display_frame, f"FPS: {avg_fps:.1f} | Dist: {dist_info}", (resW - 170, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 255, 255), 1)
 
                 # Draw detected obstacle boxes
@@ -884,10 +948,7 @@ def main():
 
                 # Bottom Info Bar
                 cv2.rectangle(display_frame, (0, resH - 30), (resW, resH), (15, 15, 15), -1)
-                if controller.mode == "OCR_READING" and controller.current_ocr_text:
-                    preview_txt = controller.current_ocr_text[:60] + "..." if len(controller.current_ocr_text) > 60 else controller.current_ocr_text
-                    cv2.putText(display_frame, f"OCR: {preview_txt}", (10, resH - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
-                elif alerts:
+                if alerts:
                     top = alerts[0]
                     cv2.putText(display_frame, f">> {top['label'].upper()} in {top['zone']} - {top['proximity']}", (10, resH - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 180, 255), 1)
                 else:
