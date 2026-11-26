@@ -39,7 +39,7 @@ HOLD_TIME_SEC = 2.0       # Hold 2 seconds for SOS
 DOUBLE_CLICK_GAP = 0.45    # Time window for double click (seconds)
 
 # Telegram Credentials
-BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "8781158016:AAEw_jaSW7kqGpDOIJPd9A9d98CcEzT254I")
+BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "9089048383:AAHl9P7B4zchlIpdtYIGXdX3V77UocG2Y2A")
 CHAT_ID = os.getenv("SC_CHAT_ID", "6019364300")
 
 # Camera & OCR Settings

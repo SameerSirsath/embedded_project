@@ -66,7 +66,7 @@ ECHO_PIN   = int(os.getenv("SC_ECHO_PIN", "24"))     # Ultrasonic ECHO
 BUZZER_PIN = int(os.getenv("SC_BUZZER_PIN", "18"))   # Active Buzzer
 
 # Telegram Credentials
-BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "8781158016:AAEw_jaSW7kqGpDOIJPd9A9d98CcEzT254I")
+BOT_TOKEN = os.getenv("SC_BOT_TOKEN", "9089048383:AAHl9P7B4zchlIpdtYIGXdX3V77UocG2Y2A")
 CHAT_ID   = os.getenv("SC_CHAT_ID", "6019364300")
 
 # Setup Raspberry Pi GPIO (Ultrasonic & Buzzer; Button is managed in HardwareButtonListener)
